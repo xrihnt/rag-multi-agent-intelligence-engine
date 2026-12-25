@@ -1,94 +1,286 @@
 # RAG Multi-Agent Intelligence Engine
 
-> **Author:** Arihant Jain · GitHub: [@xrihnt](https://github.com/xrihnt)
+> A production-shaped Retrieval-Augmented Generation engine built with **LangChain**, **LangGraph**, **Qdrant**, and local/open-source models served through **Ollama** — with a self-correcting multi-agent workflow, hybrid retrieval, neural reranking, per-claim citation grounding, caching, observability, and a Next.js dashboard.
 
-A production-shaped Retrieval Augmented Generation project using LangChain, LangGraph, Qdrant and local/open-source model providers. This scaffold intentionally excludes Claude and OpenAI dependencies.
+[![CI](https://github.com/xrihnt/rag-multi-agent-intelligence-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/xrihnt/rag-multi-agent-intelligence-engine/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![FastAPI](https://img.shields.io/badge/API-FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![Next.js 15](https://img.shields.io/badge/Dashboard-Next.js%2015-000000?logo=nextdotjs&logoColor=white)](https://nextjs.org/)
+[![Qdrant](https://img.shields.io/badge/Vector%20DB-Qdrant-DC244C?logo=qdrant&logoColor=white)](https://qdrant.tech/)
+[![Author](https://img.shields.io/badge/Author-Arihant%20Jain-blue?logo=github)](https://github.com/xrihnt)
 
-## What This Builds
+---
 
-- Document ingestion for PDFs, Markdown, text, CSV, JSON and web-ready sources.
-- Semantic chunking with metadata preservation.
-- Embeddings stored in Qdrant for semantic retrieval.
-- LangGraph multi-agent workflow with retrieval, answer synthesis, a self-checking critic, feedback-loop retry and an explicit "insufficient evidence" exit.
-- Hybrid retrieval (BM25 + dense) fused with Reciprocal Rank Fusion.
-- Two-stage retrieval with a neural cross-encoder reranker as the second stage.
-- Source confidence scoring (freshness + glob-keyed trust weights + dense/BM25 agreement) multiplied into the reranker score so trusted sources rise in ranking.
-- Content-hash deduplication at ingest, so the same chunk appearing in multiple files isn't indexed or BM25-corpused twice.
-- Per-claim citation grounding: every sentence in an answer is verified against the chunks it cites and the run is rejected when too many sentences are unsupported.
-- SQLite-backed caching for embeddings, cross-encoder scoring and final answers; JSON-structured logging with per-query trace IDs and a `/metrics` endpoint.
-- CI eval gate covering a happy-path dataset and an adversarial dataset, with a fixture-replay mode so real engine behavior can be checked offline.
-- Model routing and token budgeting across local models served by Ollama.
-- FastAPI service for ingestion, querying, health checks and evaluation hooks.
-- Docker Compose for local infrastructure and CI-ready Docker build.
-- Optional LangSmith tracing for latency, token and workflow inspection.
+## Table of Contents
 
-## Stack
+- [Overview](#overview)
+- [Feature Highlights](#feature-highlights)
+- [Architecture](#architecture)
+- [Tech Stack](#tech-stack)
+- [Project Structure](#project-structure)
+- [Quick Start](#quick-start)
+  - [Option A — Docker Compose (recommended)](#option-a--docker-compose-recommended)
+  - [Option B — Local Python](#option-b--local-python)
+  - [Optional Web Dashboard](#optional-web-dashboard)
+- [How to Use](#how-to-use)
+  - [Ingest documents](#ingest-documents)
+  - [Ask a question](#ask-a-question)
+  - [Run an evaluation](#run-an-evaluation)
+- [API Reference](#api-reference)
+- [Configuration](#configuration)
+- [Answer Grounding & Safety](#answer-grounding--safety)
+- [Evaluation & CI](#evaluation--ci)
+- [Web Dashboard](#web-dashboard)
+- [Development](#development)
+- [Deployment Notes](#deployment-notes)
+- [Author](#author)
+- [License](#license)
 
-- Python 3.11+
-- LangChain and LangGraph
-- Qdrant vector database
-- Sentence Transformers embeddings
-- Ollama local LLM runtime
-- FastAPI
-- Next.js and React for the optional local dashboard
-- Docker and Docker Compose
-- Pytest
+---
 
-## Project Layout
+## Overview
+
+This project implements a full RAG pipeline that goes beyond "embed → retrieve → generate":
+
+1. **Ingests** PDFs, Markdown, text, CSV, and JSON with content-hash deduplication.
+2. **Chunks** documents semantically or recursively, preserving metadata.
+3. **Indexes** chunks both in Qdrant (dense vectors) and a persisted BM25 index (sparse).
+4. **Orchestrates** a LangGraph multi-agent workflow: planner → hybrid retriever → cross-encoder reranker → answer agent → critic.
+5. **Self-corrects**: if grounding is weak and retry budget remains, a rewrite node expands the query and retries retrieval.
+6. **Refuses gracefully**: if grounding still fails, it exits with a structured `insufficient_evidence` response instead of fabricating an answer.
+7. **Verifies every sentence**: per-claim citations are checked against the cited chunks, and answers with too many unsupported sentences are rejected.
+8. **Caches and observes**: SQLite-backed caches for embeddings, reranker scores, and answers; JSON logs, trace IDs, counters, latency percentiles, and a `/metrics` endpoint.
+9. **Ships a dashboard**: a Next.js 15 UI for querying, inspecting citations/traces, uploading documents, browsing the corpus, running evals, and watching metrics.
+
+> **Provider policy:** this project intentionally uses **no Claude or OpenAI SDKs**. LLM calls go through Ollama, and embeddings run locally through Sentence Transformers.
+
+---
+
+## Feature Highlights
+
+| Area | Capabilities |
+|------|--------------|
+| **Ingestion** | PDF / Markdown / TXT / CSV / JSON loaders, metadata preservation, SHA-256 content-hash deduplication, multipart upload endpoint |
+| **Chunking** | Recursive splitting or semantic chunking (embedding-based breakpoints), configurable size/overlap |
+| **Retrieval** | Dense Qdrant search, BM25 sparse index, Reciprocal Rank Fusion (`RRF_K=60`), two-stage retrieve → rerank |
+| **Reranking** | Neural cross-encoder (`cross-encoder/ms-marco-MiniLM-L-6-v2`), keyword heuristic fallback, or disabled |
+| **Source confidence** | Multiplies reranker score by freshness (half-life decay) × trust (glob weights) × dense/BM25 agreement |
+| **Multi-agent graph** | Planner, retriever, answer agent, critic, query rewriter, fallback node, finalizer (LangGraph) |
+| **Grounding** | Answer-level grounding score + per-claim citation verification (term-overlap or NLI verifier), structured answers mode |
+| **Evaluation** | JSONL eval harness, happy-path + adversarial datasets, captured fixtures for offline replay, CI regression gate |
+| **Caching** | One SQLite database with embedding / cross-encoder / answer namespaces and TTL |
+| **Observability** | JSON structured logs with per-query trace IDs, counters, p50/p95/p99 latency samples, `/metrics`, optional LangSmith |
+| **API** | FastAPI with SSE streaming, optional API-key auth, per-identity token-bucket rate limiting, concurrency backpressure |
+| **Dashboard** | Next.js 15 + Tailwind 4 UI with dark mode: query, ingest, eval, corpus, metrics, trace sidebar, source inspector |
+| **Infrastructure** | Docker multi-stage build, Docker Compose (API + Qdrant + Ollama), Makefile, GitHub Actions CI |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Ingest[Ingestion Pipeline]
+        A[Documents] --> B[Loaders + Dedup]
+        B --> C[Chunking]
+        C --> D[Embeddings]
+        D --> E[(Qdrant)]
+        B --> F[BM25 Index]
+    end
+
+    subgraph Query[Query Workflow]
+        Q[Question] --> P[Planner]
+        P --> R[Hybrid Retriever]
+        E -.dense.-> R
+        F -.sparse.-> R
+        R --> RR[Reranker + Source Confidence]
+        RR --> ANS[Answer Agent - Ollama]
+        ANS --> CR[Critic: Grounding + Claim Check]
+        CR -->|pass| FIN[Finalize]
+        CR -->|fail, retries left| RW[Rewrite Query]
+        RW --> R
+        CR -->|fail, budget exhausted| FB[Insufficient Evidence Fallback]
+    end
+```
+
+### Runtime Flow
+
+1. **Ingestion** loads source files into LangChain `Document` objects, normalizes metadata, and removes duplicate chunks by content hash.
+2. **Chunking** produces retrieval-sized units (recursive or semantic).
+3. **Embeddings** are generated locally with Sentence Transformers and upserted into **Qdrant**.
+4. A **BM25 index** is persisted alongside (for hybrid search).
+5. The user question enters the **LangGraph workflow**. The planner decides the path; the retriever pulls a candidate pool (`RETRIEVE_K=20`).
+6. **Hybrid retrieval** fuses dense and BM25 lists with Reciprocal Rank Fusion.
+7. The **reranker** narrows candidates to `TOP_K=6`, adjusted by source-confidence signals.
+8. The **answer agent** drafts a grounded answer using an Ollama model, requiring `[n]` citations.
+9. The **critic** checks overall grounding and per-claim support.
+10. On failure with retry budget left, the **rewrite node** appends high-signal terms from retrieved context and loops back to retrieval.
+11. On exhausted retries, the **fallback node** emits a structured refusal (`status: "insufficient_evidence"`) with a reason.
+12. **Observability** records timings, counters, trace IDs, and grounding scores throughout.
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the deep dive.
+
+---
+
+## Tech Stack
+
+| Layer | Technology |
+|-------|------------|
+| **Language** | Python 3.11+ |
+| **Orchestration** | LangChain, LangGraph |
+| **Vector database** | Qdrant (`qdrant-client`) |
+| **Embeddings** | Sentence Transformers (`all-MiniLM-L6-v2` by default) |
+| **LLM runtime** | Ollama (`mistral:7b`, `llama3.1:8b`) |
+| **Sparse retrieval** | BM25 (`rank-bm25`) |
+| **API** | FastAPI + Uvicorn, Pydantic v2, SSE streaming |
+| **Caching** | SQLite |
+| **Evaluation** | Custom harness, pytest, fixture replay |
+| **Frontend** | Next.js 15, React 19, Tailwind CSS 4, TypeScript |
+| **Infra** | Docker, Docker Compose, GitHub Actions |
+| **Tooling** | Ruff, pytest, pytest-asyncio, Make |
+
+---
+
+## Project Structure
 
 ```text
 .
-├── src/rag_engine
-│   ├── api              # FastAPI entrypoints
-│   ├── agents           # LangGraph state and workflow
-│   ├── chunking         # Semantic chunking
-│   ├── config           # Runtime settings
-│   ├── embeddings       # Embedding provider factory
-│   ├── evaluation       # Grounding and hallucination checks
-│   ├── ingestion        # Loaders and ingestion pipeline
-│   ├── observability    # Tracing and metrics helpers
-│   ├── retrieval        # Retriever assembly
-│   ├── routing          # Model routing and token budgeting
-│   ├── tools            # Structured data tools
-│   └── vectorstore      # Qdrant integration
-├── data
-│   ├── raw              # Source documents
-│   └── processed        # Generated artifacts
-├── docs                 # Architecture notes
-├── scripts              # Operational scripts
-├── web                  # Next.js dashboard for queries, citations, grounding, and metrics
-└── tests
+├── .github/workflows/ci.yml      # Lint, test, eval gate, Docker build
+├── data/
+│   ├── raw/                      # Source documents (drop files here)
+│   ├── processed/                # Generated BM25 index, caches
+│   └── eval/
+│       ├── seed_cases.jsonl      # Happy-path evaluation cases
+│       ├── adversarial_cases.jsonl # Cases the engine must refuse
+│       └── fixtures/             # Captured outputs for offline replay
+├── docs/ARCHITECTURE.md          # Detailed design notes
+├── scripts/
+│   ├── eval_ci.py                # CI evaluation gate
+│   ├── eval_capture.py           # Refresh fixtures from a live stack
+│   └── load_test.py              # Concurrency / latency load tester
+├── src/rag_engine/
+│   ├── api/                      # FastAPI app + auth/rate limiting
+│   ├── agents/                   # LangGraph state, graph, structured answers
+│   ├── cache/                    # SQLite store + embedding/reranker/answer caches
+│   ├── chunking/                 # Recursive / semantic chunkers
+│   ├── config/                   # Pydantic settings
+│   ├── embeddings/               # Embedding provider factory
+│   ├── evaluation/               # Grounding, claim checks, NLI verifier, harness, fixtures
+│   ├── ingestion/                # Loaders, dedup, pipeline
+│   ├── observability/            # Counters, logging, tracing, backpressure
+│   ├── retrieval/                # BM25, hybrid RRF, rerankers, source confidence, query rewriter
+│   ├── routing/                  # Model router + token budgeting
+│   ├── tools/                    # Structured query helpers
+│   ├── utils/                    # Tokenization helpers
+│   ├── vectorstore/              # Qdrant integration
+│   └── cli.py                    # rag-ingest / rag-eval entrypoints
+├── tests/                        # 26 pytest modules
+├── web/                          # Next.js 15 dashboard
+├── Dockerfile                    # Multi-stage production image
+├── docker-compose.yml            # API + Qdrant + Ollama
+├── pyproject.toml                # Package metadata, deps, tool config
+├── Makefile                      # Common dev commands
+└── LICENSE                       # MIT
 ```
+
+---
 
 ## Quick Start
 
-### Option A: Docker Compose (recommended)
+### Option A — Docker Compose (recommended)
 
-1. Create an environment file:
+**Prerequisites:** Docker Desktop / Docker Engine with Compose.
+
+1. **Create your environment file:**
+
+   ```bash
+   cp .env.example .env
+   ```
+
+2. **Start the stack** (API + Qdrant + Ollama):
+
+   ```bash
+   docker compose up -d
+   ```
+
+   The API starts immediately. The Qdrant collection is created on first ingest, and the LLM connection is opened lazily on the first `/query`.
+
+3. **Pull local models into Ollama:**
+
+   ```bash
+   docker compose exec ollama ollama pull llama3.1:8b
+   docker compose exec ollama ollama pull mistral:7b
+   ```
+
+4. **Add documents** to `data/raw/` (bind-mounted into the API container) and ingest:
+
+   ```bash
+   curl -X POST http://localhost:8000/ingest \
+     -H "Content-Type: application/json" \
+     -d '{"source_path":"data/raw"}'
+   ```
+
+5. **Ask a question:**
+
+   ```bash
+   curl -X POST http://localhost:8000/query \
+     -H "Content-Type: application/json" \
+     -d '{"question":"What are the main themes in the ingested documents?"}'
+   ```
+
+6. **Start the dashboard** (optional — see [below](#optional-web-dashboard)).
+
+### Option B — Local Python
+
+1. **Start only the infrastructure:**
+
+   ```bash
+   docker compose up -d qdrant ollama
+   docker compose exec ollama ollama pull llama3.1:8b
+   docker compose exec ollama ollama pull mistral:7b
+   ```
+
+2. **Create a virtual environment and install the package:**
+
+   ```bash
+   python -m venv .venv
+   # Windows: .venv\Scripts\activate
+   source .venv/bin/activate
+   pip install -e ".[dev]"
+   ```
+
+3. **Ingest and serve:**
+
+   ```bash
+   rag-ingest --source data/raw
+   uvicorn rag_engine.api.main:app --reload
+   ```
+
+### Optional Web Dashboard
 
 ```bash
-cp .env.example .env
+cd web
+cp .env.local.example .env.local   # set RAG_API_URL if not http://localhost:8000
+npm install
+npm run dev
 ```
 
-2. Start the full stack (API, Qdrant, Ollama):
+Open <http://localhost:3000>. The dashboard's API routes proxy to FastAPI, so the backend URL never reaches the browser and CORS stays simple.
+
+---
+
+## How to Use
+
+### Ingest documents
+
+CLI:
 
 ```bash
-docker compose up -d
+rag-ingest --source data/raw
 ```
 
-The API container starts immediately; the Qdrant collection is created
-on first ingest and the LLM connection is established lazily on the
-first `/query` call.
-
-3. Pull local models into the Ollama container:
-
-```bash
-docker compose exec ollama ollama pull llama3.1:8b
-docker compose exec ollama ollama pull mistral:7b
-```
-
-4. Drop documents in `data/raw/` (the directory is bind-mounted into the
-   API container), then trigger ingestion:
+HTTP:
 
 ```bash
 curl -X POST http://localhost:8000/ingest \
@@ -96,112 +288,281 @@ curl -X POST http://localhost:8000/ingest \
   -d '{"source_path":"data/raw"}'
 ```
 
-5. Ask a question:
+Or upload files directly:
+
+```bash
+curl -X POST http://localhost:8000/ingest/upload \
+  -F "files=@path/to/document.pdf"
+```
+
+The response reports indexed chunks and the number of duplicates removed.
+
+### Ask a question
 
 ```bash
 curl -X POST http://localhost:8000/query \
   -H "Content-Type: application/json" \
-  -d '{"question":"What are the main themes in the ingested documents?"}'
+  -d '{"question":"Summarize the key points in the documents."}'
 ```
 
-The response includes an `iteration` field showing how many feedback-loop
-retries the critic triggered (0 when the first answer met the grounding
-threshold) and a `status` field that is `"ok"` when the critic was
-satisfied or `"insufficient_evidence"` when the retry budget was exhausted
-without clearing the grounding threshold - in that case `answer` is a
-structured refusal rather than a fabricated response. The response also
-carries `grounded_claim_rate` and a `claim_grounding` array, one entry per
-sentence in the answer with its parsed citations and per-claim support
-score, so downstream UIs can highlight unsupported claims.
+Useful request fields:
 
-6. Start the optional dashboard:
+| Field | Default | Description |
+|-------|---------|-------------|
+| `question` | — (required, min 3 chars) | User question |
+| `filters` | `null` | Optional metadata filters passed to retrieval |
+| `bypass_cache` | `false` | Skip the answer cache for a fresh run |
+| `structured_answers` | `null` | Per-request override for structured JSON answers |
+| `claim_verifier_mode` | `null` | Per-request override: `"overlap"` or `"nli"` |
+
+Key response fields:
+
+- `answer` — final grounded answer (or a structured refusal)
+- `status` — `"ok"` or `"insufficient_evidence"`
+- `grounding_score` and `grounded_claim_rate`
+- `claim_grounding` — per-sentence citations and support scores
+- `citations` — cited source chunks
+- `iteration` — number of feedback-loop retries
+- `pipeline_trace` — per-node timings
+- `warnings` and fallback `reason`
+
+Streamed SSE variant:
 
 ```bash
-cd web
-cp .env.local.example .env.local
-npm install
-npm run dev
+curl -N -X POST http://localhost:8000/query/stream \
+  -H "Content-Type: application/json" \
+  -d '{"question":"How does hybrid retrieval work?"}'
 ```
 
-Open `http://localhost:3000`. The dashboard proxies `/api/query` and
-`/api/metrics` to FastAPI through `RAG_API_URL`, then shows the answer,
-citations, per-claim grounding, pipeline trace and runtime counters.
-
-7. Evaluate the engine against a JSONL of cases:
+### Run an evaluation
 
 ```bash
+# Markdown report against the default seed dataset (live stack)
 rag-eval --cases data/eval/seed_cases.jsonl --format markdown
+
+# Offline replay using a captured fixture (no Qdrant / Ollama needed)
+rag-eval --cases data/eval/seed_cases.jsonl --fixture data/eval/fixtures/seed.json
 ```
 
-Customize `data/eval/seed_cases.jsonl` for your own corpus before running.
-The companion `data/eval/adversarial_cases.jsonl` is meant to *fail* —
-each case is a question the engine should refuse with
-`status: "insufficient_evidence"`. To run the harness offline against
-captured outputs, pass `--fixture data/eval/fixtures/seed.json`. Refresh
-fixtures from a live stack with `python scripts/eval_capture.py`.
-
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the case schema and
-the feedback-loop semantics.
-
-### Option B: Local Python (no API container)
-
-1. Start infrastructure only:
+Refresh fixtures from a live stack:
 
 ```bash
-docker compose up -d qdrant ollama
-docker compose exec ollama ollama pull llama3.1:8b
-docker compose exec ollama ollama pull mistral:7b
+python scripts/eval_capture.py \
+  --cases data/eval/seed_cases.jsonl \
+  --fixture data/eval/fixtures/seed.json
 ```
 
-2. Install the package and run the API on the host:
+---
+
+## API Reference
+
+Base URL: `http://localhost:8000`
+
+| Method | Endpoint | Auth | Purpose |
+|--------|----------|------|---------|
+| `GET` | `/health` | Public | Service health check (`status`, `environment`) |
+| `GET` | `/livez` | Public | Liveness probe |
+| `GET` | `/metrics` | Public | Counters + latency sample summary |
+| `POST` | `/query` | Optional API key | Run a question through the graph |
+| `POST` | `/query/stream` | Optional API key | SSE stream of tokens / updates / final result |
+| `POST` | `/ingest` | Optional API key | Ingest a server-side path or directory |
+| `POST` | `/ingest/upload` | Optional API key | Upload files (multipart) and ingest |
+| `POST` | `/eval/run` | Optional API key | Run evaluation on `seed` or `adversarial` (limit 1–100) |
+| `POST` | `/eval/stream` | Optional API key | Stream evaluation progress/results via SSE |
+| `GET` | `/corpus/stats` | Optional API key | Corpus counts / collection info |
+| `GET` | `/corpus/sources` | Optional API key | List ingested source documents |
+| `GET` | `/corpus/source` | Optional API key | Inspect a single source |
+
+**Authentication:** when `API_KEYS_CSV` is set, protected endpoints require header `X-API-Key: <key>`. Leaving it empty disables auth for local development.
+
+**Rate limiting & backpressure:** each identity gets a token bucket (`RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_BURST`). Too many concurrent `/query` or `/ingest` calls are rejected with `429` and `Retry-After`.
+
+---
+
+## Configuration
+
+Settings are read from environment variables / `.env` (see `.env.example` for a starter file).
+
+### Application & infrastructure
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `APP_NAME` | `rag-multi-agent-intelligence-engine` | Application name |
+| `APP_ENV` | `local` | Environment label |
+| `LOG_LEVEL` | `INFO` | Logging level |
+| `QDRANT_URL` | `http://localhost:6333` | Qdrant endpoint |
+| `QDRANT_COLLECTION` | `documents` | Qdrant collection name |
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama endpoint |
+| `CHAT_MODEL_FAST` | `mistral:7b` | Fast chat model |
+| `CHAT_MODEL_REASONING` | `llama3.1:8b` | Reasoning chat model |
+| `CHAT_MODEL_STRUCTURED` | `llama3.1:8b` | Model for structured answers |
+| `EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Sentence Transformers model |
+| `TOKEN_ENCODING` | `cl100k_base` | tiktoken encoding for token budgeting |
+| `LOG_FORMAT` | `json` | `json` or `text` logging |
+
+### Ingestion & chunking
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `CHUNK_SIZE` | `900` | Chunk size (≥ 200) |
+| `CHUNK_OVERLAP` | `120` | Chunk overlap |
+| `CHUNKING_MODE` | `recursive` | `recursive` or `semantic` |
+| `SEMANTIC_BREAKPOINT_TYPE` | `percentile` | Semantic breakpoint strategy |
+| `ENABLE_INGEST_DEDUP` | `true` | Skip duplicate chunks by SHA-256 hash |
+| `BM25_INDEX_PATH` | `data/processed/bm25_index.pkl` | Persisted BM25 index path |
+
+### Retrieval & reranking
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `RETRIEVAL_MODE` | `hybrid` | `hybrid` (dense + BM25) or `dense` |
+| `RETRIEVE_K` | `20` | First-stage candidate pool |
+| `TOP_K` | `6` | Final chunks kept after reranking |
+| `RRF_K` | `60` | Reciprocal Rank Fusion constant |
+| `MAX_CONTEXT_TOKENS` | `6000` | Context token budget |
+| `RERANKER_MODE` | `cross_encoder` | `cross_encoder`, `keyword`, or `disabled` |
+| `CROSS_ENCODER_MODEL` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Reranker model |
+| `ENABLE_SOURCE_CONFIDENCE` | `true` | Multiply rerank score by confidence |
+| `FRESHNESS_HALF_LIFE_DAYS` | `365` | Freshness decay half-life |
+| `AGREEMENT_BOOST` | `1.2` | Boost when dense + BM25 both ranked a doc |
+| `SOURCE_WEIGHTS` | `{}` | JSON glob → trust multiplier map |
+
+### Grounding & feedback loop
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `ENABLE_FEEDBACK_LOOP` | `true` | Allow rewrite-and-retry loop |
+| `GROUNDING_THRESHOLD` | `0.6` | Minimum grounding score to skip retry |
+| `MAX_RETRY_ITERATIONS` | `1` | Retry cap (0–3) |
+| `ENFORCE_PER_CLAIM_CITATIONS` | `true` | Gate on per-claim grounded rate |
+| `CLAIM_SUPPORT_THRESHOLD` | `0.2` | Per-claim support floor |
+| `MIN_GROUNDED_CLAIM_RATE` | `0.5` | Fraction of claims that must be grounded |
+| `CLAIM_VERIFIER_MODE` | `overlap` | `overlap` heuristic or `nli` cross-encoder |
+| `NLI_MODEL` | `cross-encoder/nli-deberta-v3-base` | NLI verifier model |
+| `STRUCTURED_ANSWERS` | `false` | Force JSON `{claims: [...]}` answers |
+
+### Caching, security & limits
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `CACHE_ENABLED` | `true` | Master cache toggle |
+| `CACHE_PATH` | `data/processed/cache.sqlite` | SQLite cache file |
+| `CACHE_TTL_SECONDS` | `86400` | Cache entry TTL |
+| `ANSWER_CACHE_ENABLED` | `true` | Toggle answer cache independently |
+| `API_KEYS_CSV` | `""` | Comma-separated API keys (empty = auth disabled) |
+| `RATE_LIMIT_PER_MINUTE` | `60` | Token bucket refill rate |
+| `RATE_LIMIT_BURST` | `20` | Token bucket capacity |
+| `MAX_CONCURRENT_QUERIES` | `4` | Backpressure ceiling for queries |
+| `MAX_CONCURRENT_INGEST` | `1` | Backpressure ceiling for ingest |
+| `BACKPRESSURE_RETRY_AFTER_SECONDS` | `5` | `Retry-After` value on 429 |
+
+### Evaluation & tracing
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `EVAL_BASELINE_GROUNDING` | `0.0` | CI floor for seed mean grounding |
+| `EVAL_BASELINE_STATUS_MATCH_RATE` | `0.0` | CI floor for status match rate |
+| `LANGCHAIN_TRACING_V2` | `false` | Enable LangSmith tracing |
+| `LANGCHAIN_PROJECT` | `rag-multi-agent-engine` | LangSmith project name |
+| `LANGCHAIN_API_KEY` | unset | LangSmith API key |
+
+---
+
+## Answer Grounding & Safety
+
+The engine is designed to answer only what the corpus supports:
+
+- **Answer-level grounding** scores citation density, term overlap with retrieved context, and hedging language.
+- **Per-claim grounding** splits the answer into sentences, parses each `[n]` citation, and verifies the cited chunks actually support the sentence. Unsupported claims lower `grounded_claim_rate`.
+- **Feedback loop**: failing answers trigger a bounded deterministic query rewrite (adds high-frequency terms from top chunks) and retry retrieval. `iteration` in the response shows how many retries ran.
+- **Explicit refusal**: when retries are exhausted, the fallback node returns a structured `insufficient_evidence` response with `citations` cleared and a `reason` (`no_retrieved_context`, `low_per_claim_grounding`, or `low_grounding_after_retry`). Only `status="ok"` answers are cached.
+- **Adversarial coverage**: the adversarial eval dataset asserts that out-of-corpus and false-premise questions are refused.
+
+---
+
+## Evaluation & CI
+
+### Datasets
+
+- `data/eval/seed_cases.jsonl` — happy-path questions the engine should answer.
+- `data/eval/adversarial_cases.jsonl` — questions the engine should refuse (`expected_status: insufficient_evidence`).
+
+Each case can specify `must_cite` substrings and `expected_terms`; the harness reports grounding, citation hit rate, term recall, iterations, status, and latency.
+
+### Runners
+
+- **Fixture runner** — replays captured outputs from `data/eval/fixtures/{seed,adversarial}.json`; used in CI so no models are downloaded.
+- **Stub runner** — fallback when no fixture exists.
+- **Live runner** — `rag-eval` without `--fixture` drives the real graph.
+
+### CI workflow (`.github/workflows/ci.yml`)
+
+Runs on pushes and pull requests to `main`:
+
+1. Checkout + Python 3.11
+2. Install dependencies (`pip install -e ".[dev]"`)
+3. **Lint** — `ruff check src tests`
+4. **Test** — `pytest`
+5. **Eval gate** — `python scripts/eval_ci.py` with `EVAL_BASELINE_GROUNDING=0.5` and `EVAL_BASELINE_STATUS_MATCH_RATE=1.0`
+6. **Docker build** — `docker build -t rag-engine:ci .`
+
+---
+
+## Web Dashboard
+
+The frontend in `web/` is a Next.js 15 App Router application with a proxy layer (`app/api/**`) that forwards requests to FastAPI via `RAG_API_URL`.
+
+Pages:
+
+- **Query** (`/`) — ask questions, stream tokens, view answers with inline citations, per-claim grounding, trace sidebar, and source inspector.
+- **Ingest** (`/ingest`) — upload files and trigger ingestion runs.
+- **Eval** (`/eval`) — run seed/adversarial evals with live progress and metrics.
+- **Corpus** (`/corpus`) — inspect indexed sources and corpus stats.
+- **Metrics** (`/metrics`) — counters, latency charts, and runtime health.
+
+Features: dark/light theme (no flash on load), citation flashing, downloadable trace export, and sparkline/latency charts.
+
+---
+
+## Development
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate
+# Install with dev tools
 pip install -e ".[dev]"
-rag-ingest --source data/raw
+
+# Run the API with hot reload
 uvicorn rag_engine.api.main:app --reload
+# or
+make api
+
+# Lint
+ruff check src tests
+# or
+make lint
+
+# Test suite
+pytest
+# or
+make test
+
+# Load testing (against a running API)
+python scripts/load_test.py --concurrency 32 --requests 5
+python scripts/load_test.py --mode stream --concurrency 16 --requests 3
+python scripts/load_test.py --concurrency 16 --requests 10 --bypass-cache
 ```
+
+See [scripts/README.md](scripts/README.md) for load-testing details and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for internals.
+
+---
 
 ## Deployment Notes
 
-This repo includes `vercel.json` for a lightweight FastAPI deployment shape. For heavier RAG workloads, deploy the API as a container service and keep Qdrant as a managed or long-running service. Vercel is best used for thin API routes or a frontend gateway.
+- `Dockerfile` builds a two-stage `python:3.11-slim` image running as a non-root `app` user with a healthcheck on `/health`.
+- `docker-compose.yml` runs the full local stack: API, Qdrant, Ollama.
+- `vercel.json` is included for lightweight FastAPI deployments, but for real RAG workloads deploy the API as a long-running container and use managed/long-running Qdrant + model serving. Vercel is best suited as a thin API gateway or frontend host.
+- Ollama parallelism can be raised for load tests: `OLLAMA_NUM_PARALLEL=8 OLLAMA_MAX_QUEUE=1024 ollama serve`.
 
-## Environment
-
-The default setup uses local providers:
-
-- `OLLAMA_BASE_URL=http://localhost:11434`
-- `CHAT_MODEL_FAST=mistral:7b`
-- `CHAT_MODEL_REASONING=llama3.1:8b`
-- `EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2`
-- `QDRANT_URL=http://localhost:6333`
-- `ENABLE_FEEDBACK_LOOP=true` (set to `false` to keep the legacy linear pipeline)
-- `GROUNDING_THRESHOLD=0.6` (minimum score to skip the rewrite-and-retry loop)
-- `MAX_RETRY_ITERATIONS=1` (hard cap on feedback-loop iterations per query)
-- `ENFORCE_PER_CLAIM_CITATIONS=true` (set to `false` to keep claim grounding for visibility only and skip the gate)
-- `CLAIM_SUPPORT_THRESHOLD=0.2` (term-overlap floor for a single claim to count as supported)
-- `MIN_GROUNDED_CLAIM_RATE=0.5` (fraction of claims that must be grounded for the answer to ship)
-- `RETRIEVAL_MODE=hybrid` (`dense` to disable BM25 fusion)
-- `BM25_INDEX_PATH=data/processed/bm25_index.pkl` (rebuilt on every ingest)
-- `RRF_K=60` (Reciprocal Rank Fusion constant)
-- `RETRIEVE_K=20` (first-stage candidate pool, narrowed to `TOP_K` by the reranker)
-- `RERANKER_MODE=cross_encoder` (`keyword` for the term-overlap heuristic, `disabled` to skip reranking entirely)
-- `CROSS_ENCODER_MODEL=cross-encoder/ms-marco-MiniLM-L-6-v2` (~80 MB, downloaded on first use)
-- `ENABLE_INGEST_DEDUP=true` (set to `false` to keep duplicate chunks; the SHA-256 hash is still written to metadata so you can dedupe later)
-- `ENABLE_SOURCE_CONFIDENCE=true` (multiplies reranker scores by freshness × trust × agreement)
-- `FRESHNESS_HALF_LIFE_DAYS=365` (how fast a doc's freshness signal decays)
-- `AGREEMENT_BOOST=1.2` (multiplier when both dense and BM25 ranked a doc)
-- `SOURCE_WEIGHTS={}` (JSON dict mapping glob -> trust multiplier; e.g. `{"docs/**": 1.2}`)
-- `EVAL_BASELINE_GROUNDING=0.0` (CI eval gate floor for `seed.mean_grounding`; raise to gate on regressions)
-- `EVAL_BASELINE_STATUS_MATCH_RATE=0.0` (CI eval gate floor for `status_match_rate` on both datasets; catches adversarial cases that stop being refused)
-- `CACHE_ENABLED=true` (set to `false` to bypass all caches)
-- `CACHE_PATH=data/processed/cache.sqlite` (single SQLite file holding embedding, reranker and answer namespaces)
-- `CACHE_TTL_SECONDS=86400` (default expiry; embeddings can be much longer in practice, answer cache benefits from shorter)
-- `ANSWER_CACHE_ENABLED=true` (orthogonal toggle for the question-keyed answer cache; pass `bypass_cache=true` on a `/query` to fetch fresh)
-- `LOG_FORMAT=json` (set to `text` for human-readable lines instead)
-
-LangSmith is optional. Enable it only if you want hosted tracing.
+---
 
 ## Author
 
